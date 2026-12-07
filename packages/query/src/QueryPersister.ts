@@ -28,7 +28,7 @@
  *
  * @since 0.1.0
  */
-import { Duration, Effect, Fiber, Layer, Option, Result, Schema } from "effect";
+import { Duration, Effect, Latch, Layer, Option, Result, Schema } from "effect";
 import { KeyValueStore } from "effect/persistence";
 import { jsonKey, keyLabel } from "./internal/jsonKey.ts";
 import { persistCodec } from "./internal/persistCodec.ts";
@@ -48,7 +48,11 @@ export interface Options {
   readonly buster?: string | undefined;
   /** Snapshots older than this are discarded. Default 24 hours. */
   readonly maxAge?: Duration.Input | undefined;
-  /** Coalesce writes. Default 1 second. */
+  /**
+   * Coalesce writes. Default 1 second. Losing focus writes pending changes
+   * right away; later changes are throttled again, except mutation changes,
+   * which are written right away while unfocused.
+   */
   readonly throttle?: Duration.Input | undefined;
   /**
    * `"blocking"` (default) restores while the layer is built, so the first
@@ -359,7 +363,9 @@ export const removeClient = (
 
 /**
  * Restore on startup, then keep storage in sync (throttled) while the layer
- * is alive; a final snapshot is written when it closes.
+ * is alive. Pending writes flush when the app loses focus, and mutation
+ * changes while unfocused are written right away. A final snapshot is written
+ * when it closes.
  *
  * @since 0.1.0
  * @category layers
@@ -397,37 +403,62 @@ export const layer = (
         yield* Effect.forkScoped(restoreOnce);
       }
 
+      // Storage errors are dropped; a defect (e.g. a throwing
+      // `shouldPersistQuery`) is logged, so it cannot end the write loop.
       const write = persist(options).pipe(
         Effect.provideContext(context),
         Effect.ignore({ log: false }),
+        Effect.ignoreCause({ log: true }),
       );
-      let pending: Fiber.Fiber<void> | undefined;
+      const pending = Latch.makeUnsafe();
+      const immediate = Latch.makeUnsafe();
+      let dirty = false;
       const schedule = () => {
-        if (pending !== undefined || restoring.isRestoring()) {
+        if (restoring.isRestoring()) {
           return;
         }
-        pending = client.runtime.runFork(
-          Effect.sleep(resolved.throttle).pipe(
-            Effect.andThen(Effect.sync(() => (pending = undefined))),
-            Effect.andThen(write),
-          ),
-        );
+        dirty = true;
+        pending.openUnsafe();
+      };
+      // Mutations change rarely and cannot be refetched (a paused one is the
+      // user's intent), so a hidden tab that may be killed writes them now.
+      const scheduleMutation = () => {
+        schedule();
+        if (dirty && !client.runtime.focus.isFocused()) {
+          immediate.openUnsafe();
+        }
       };
       const unsubscribeQueries = client.cache.subscribe(schedule);
-      const unsubscribeMutations = client.mutationCache.subscribe(schedule);
+      const unsubscribeMutations = client.mutationCache.subscribe(scheduleMutation);
+      const unsubscribeFocus = client.runtime.focus.subscribe((focused) => {
+        if (!focused && dirty) {
+          immediate.openUnsafe();
+        }
+      });
       yield* Effect.addFinalizer(() =>
         Effect.suspend(() => {
           unsubscribeQueries();
           unsubscribeMutations();
-          // A throttled write must not land after the final one (or after
-          // `removeClient`).
-          const throttled = pending;
-          pending = undefined;
-          const stopThrottled = throttled ? Fiber.interrupt(throttled) : Effect.void;
+          unsubscribeFocus();
           // Closed before a background restore finished: the cache does not
           // reflect storage yet, so writing it would wipe the stored snapshot.
-          return restoring.isRestoring() ? stopThrottled : Effect.andThen(stopThrottled, write);
+          return restoring.isRestoring() ? Effect.void : write;
         }),
+      );
+      const flush = Effect.suspend(() => {
+        dirty = false;
+        pending.closeUnsafe();
+        immediate.closeUnsafe();
+        return write;
+      });
+      // Forked after the finalizer is registered, so closing the scope
+      // interrupts this loop (waiting for an in-flight write) before the final
+      // write: no loop write can land after it, or after `removeClient`.
+      yield* pending.await.pipe(
+        Effect.andThen(Effect.raceFirst(Effect.sleep(resolved.throttle), immediate.await)),
+        Effect.andThen(Effect.uninterruptible(flush)),
+        Effect.forever,
+        Effect.forkScoped,
       );
     }),
   );

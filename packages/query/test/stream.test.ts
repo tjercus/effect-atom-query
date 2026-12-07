@@ -1,5 +1,15 @@
 import { assert, describe, it } from "@effect/vitest";
-import { Cause, Context, Effect, Exit, Fiber, Option, Queue, Stream } from "effect";
+import {
+  Cause,
+  Context,
+  Effect,
+  Exit,
+  Fiber,
+  FiberDiagnostics,
+  Option,
+  Queue,
+  Stream,
+} from "effect";
 import { TestClock } from "effect/testing";
 import { expectTypeOf } from "vite-plus/test";
 import { Query, type QueryClient, QueryObserver, QueryResult } from "../src/index.ts";
@@ -53,6 +63,32 @@ const makeSource = <U>() => {
 };
 
 describe("stream: applying updates", () => {
+  it.effect("releases stream fibers when the client scope closes", () =>
+    Effect.gen(function* () {
+      const diagnostics = FiberDiagnostics.makeUnsafe();
+      const source = makeSource<Item>();
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const { registry } = yield* setup();
+          const q = Query.single({
+            key: ["diagnostic-stream"],
+            run: Effect.succeed<ReadonlyArray<Item>>([item(1)]),
+            stream: { updates: source.updates, apply: upsert },
+          });
+          registry.mount(q);
+          yield* settle;
+          assert.strictEqual(source.state.opened, 1);
+          const fibers = yield* FiberDiagnostics.snapshot(diagnostics);
+          assert.isTrue(fibers.some((fiber) => fiber._tag === "Blocked"));
+        }),
+      ).pipe(Effect.withSupervisor(diagnostics));
+      yield* FiberDiagnostics.settle(diagnostics);
+      assert.strictEqual(source.state.closed, 1);
+      assert.deepStrictEqual(yield* FiberDiagnostics.snapshot(diagnostics), []);
+      assert.deepStrictEqual(yield* FiberDiagnostics.unjoinedDefects(diagnostics), []);
+    }),
+  );
+
   it.effect("applies updates to the data while the query is observed", () =>
     Effect.gen(function* () {
       const { registry } = yield* setup();
