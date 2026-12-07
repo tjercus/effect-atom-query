@@ -1,5 +1,16 @@
 # @effect-atom-query/query
 
+## 1.5.0-next.1
+
+### Minor Changes
+
+- 0f024e4: Raise the minimum supported `effect` version to 4.2.1, and for react and
+  devtools also the minimum `@effect/atom-react` version.
+  Keep shared registries bound while React Activity hides a provider, and flush
+  pending persistence writes when the app loses focus. While unfocused, mutation
+  changes are persisted right away; a persistence write that dies is logged
+  instead of stopping later writes.
+
 ## 1.5.0-next.0
 
 ### Minor Changes
