@@ -1,5 +1,5 @@
 import { act, render, renderHook, screen, waitFor } from "@testing-library/react";
-import { useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { Effect, Option } from "effect";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import * as React from "react";
@@ -30,6 +30,9 @@ afterEach(async () => {
     await dispose();
   }
 });
+
+// `<Activity>` ships in React 19.2; CI also tests the minimum supported React.
+const itWithActivity = "Activity" in React ? it : it.skip;
 
 describe("QueryClientProvider", () => {
   it("provides the client and binds it to the atom registry", async () => {
@@ -65,6 +68,101 @@ describe("QueryClientProvider", () => {
     });
     expect(result.current).toBe(client);
   });
+
+  itWithActivity.each(["owned", "shared"] as const)(
+    "keeps the %s registry bound while React Activity hides the provider",
+    async (kind) => {
+      const { client } = setup();
+      const shared = kind === "shared" ? AtomRegistry.make() : undefined;
+      let registry: AtomRegistry.AtomRegistry | undefined;
+      const q = Query.single({ key: ["activity"], run: Effect.succeed("data") });
+      function View() {
+        registry = React.useContext(RegistryContext);
+        const result = useAtomValue(q);
+        return <p>{result.isSuccess ? result.data.value : "…"}</p>;
+      }
+      const tree = (mode: "visible" | "hidden") => (
+        <React.Activity mode={mode}>
+          <QueryClientProvider client={client} {...(shared ? { registry: shared } : {})}>
+            <View />
+          </QueryClientProvider>
+        </React.Activity>
+      );
+      const { rerender, unmount } = render(tree("visible"));
+      expect(await screen.findByText("data")).toBeTruthy();
+      const bound = registry!;
+      rerender(tree("hidden"));
+      await new Promise((resolve) => setTimeout(resolve, 20)); // past a deferred unbind
+      expect(bound.get(QueryClient.current)).toEqual(Option.some(client));
+      rerender(tree("visible"));
+      expect(await screen.findByText("data")).toBeTruthy();
+      unmount();
+      if (shared) {
+        await waitFor(() => expect(shared.get(QueryClient.current)).toEqual(Option.none()));
+        shared.dispose();
+      }
+    },
+  );
+
+  itWithActivity("unbinds a shared registry when its hidden Activity unmounts", async () => {
+    const { client } = setup();
+    const registry = AtomRegistry.make();
+    const tree = (mode: "visible" | "hidden") => (
+      <React.Activity mode={mode}>
+        <QueryClientProvider client={client} registry={registry} />
+      </React.Activity>
+    );
+    const { rerender, unmount } = render(tree("visible"));
+    rerender(tree("hidden"));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(registry.get(QueryClient.current)).toEqual(Option.some(client));
+    unmount();
+    await waitFor(() => expect(registry.get(QueryClient.current)).toEqual(Option.none()));
+    registry.dispose();
+  });
+
+  itWithActivity(
+    "unbinds a shared registry when a provider pre-rendered in a hidden Activity unmounts",
+    async () => {
+      const { client } = setup();
+      const registry = AtomRegistry.make();
+      const { unmount } = render(
+        <React.Activity mode="hidden">
+          <QueryClientProvider client={client} registry={registry} />
+        </React.Activity>,
+      );
+      expect(registry.get(QueryClient.current)).toEqual(Option.some(client));
+      unmount();
+      await waitFor(() => expect(registry.get(QueryClient.current)).toEqual(Option.none()));
+      registry.dispose();
+    },
+  );
+
+  itWithActivity.each(["reveal", "unmount"] as const)(
+    "keeps a shared registry bound when the client changes while hidden, then %ss",
+    async (next) => {
+      const a = setup();
+      const b = setup();
+      const registry = AtomRegistry.make();
+      const tree = (mode: "visible" | "hidden", client: typeof a.client) => (
+        <React.Activity mode={mode}>
+          <QueryClientProvider client={client} registry={registry} />
+        </React.Activity>
+      );
+      const { rerender, unmount } = render(tree("visible", a.client));
+      rerender(tree("hidden", a.client));
+      rerender(tree("hidden", b.client));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(registry.get(QueryClient.current)).toEqual(Option.some(a.client));
+      if (next === "reveal") {
+        rerender(tree("visible", b.client));
+        expect(registry.get(QueryClient.current)).toEqual(Option.some(b.client));
+      }
+      unmount();
+      await waitFor(() => expect(registry.get(QueryClient.current)).toEqual(Option.none()));
+      registry.dispose();
+    },
+  );
 
   describe("with an existing registry", () => {
     it("binds the client into it and provides it to hooks", async () => {
@@ -127,6 +225,18 @@ describe("QueryClientProvider", () => {
       await waitFor(() => expect(registry.get(QueryClient.current)).toEqual(Option.none()));
     });
 
+    it("does not unbind a client replaced externally", async () => {
+      const a = setup();
+      const b = setup();
+      const registry = AtomRegistry.make();
+      const { unmount } = render(<QueryClientProvider client={a.client} registry={registry} />);
+      registry.set(QueryClient.current, Option.some(b.client));
+      unmount();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(registry.get(QueryClient.current)).toEqual(Option.some(b.client));
+      registry.dispose();
+    });
+
     it("does not throw when the registry is disposed before the deferred unbind", () => {
       // Vitest runs a spec's afterEach (disposing the registry) before
       // testing-library's cleanup (unmounting the provider).
@@ -161,7 +271,31 @@ describe("QueryClientProvider", () => {
       }
     });
 
+    it("reports a subscriber error from the deferred unbind without throwing", () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const reported = vi.fn();
+      vi.stubGlobal("reportError", reported);
+      try {
+        const { client } = setup();
+        const registry = AtomRegistry.make();
+        const { unmount } = render(<QueryClientProvider client={client} registry={registry} />);
+        const failure = new Error("subscriber");
+        registry.subscribe(QueryClient.current, (bound) => {
+          if (Option.isNone(bound)) {
+            throw failure;
+          }
+        });
+        unmount();
+        expect(() => vi.runAllTimers()).not.toThrow();
+        expect(reported).toHaveBeenCalledWith(failure);
+      } finally {
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
+    });
+
     it("stays bound when a new provider takes over before the deferred unbind", async () => {
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
       const { client } = setup();
       const registry = AtomRegistry.make();
       const first = render(<QueryClientProvider client={client} registry={registry} />);
@@ -169,6 +303,40 @@ describe("QueryClientProvider", () => {
       render(<QueryClientProvider client={client} registry={registry} />);
       await new Promise((r) => setTimeout(r, 20)); // past the first provider's unbind
       expect(registry.get(QueryClient.current)).toEqual(Option.some(client));
+      expect(error).not.toHaveBeenCalled();
+    });
+
+    it("binds a new provider's client on its first render after another unmounts", () => {
+      const a = setup();
+      const b = setup();
+      const registry = AtomRegistry.make();
+      render(<QueryClientProvider client={a.client} registry={registry} />).unmount();
+      const seen: Array<QueryClient.Service | undefined> = [];
+      function View() {
+        seen.push(Option.getOrUndefined(useAtomValue(QueryClient.current)));
+        return null;
+      }
+      // A later commit, before the first provider's deferred unbind runs.
+      render(
+        <QueryClientProvider client={b.client} registry={registry}>
+          <View />
+        </QueryClientProvider>,
+      );
+      expect(seen[0]).toBe(b.client);
+    });
+
+    it("does not report two providers when a keyed provider remounts in one commit", async () => {
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const { client } = setup();
+      const registry = AtomRegistry.make();
+      const tree = (key: string) => (
+        <QueryClientProvider key={key} client={client} registry={registry} />
+      );
+      const { rerender } = render(tree("a"));
+      rerender(tree("b"));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(registry.get(QueryClient.current)).toEqual(Option.some(client));
+      expect(error).not.toHaveBeenCalled();
     });
 
     it("unbinds the previous registry when the registry changes", async () => {

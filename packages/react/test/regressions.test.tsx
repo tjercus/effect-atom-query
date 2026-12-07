@@ -67,7 +67,10 @@ describe("changes between render and subscribe", () => {
           </QueryClientProvider>,
         );
       });
-      await sleep(100);
+      const deadline = Date.now() + 2_000;
+      while (el.textContent !== "A:5" && Date.now() < deadline) {
+        await sleep(10);
+      }
       expect(el.textContent).toBe("A:5");
     } finally {
       root.unmount();

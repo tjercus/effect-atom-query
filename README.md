@@ -39,7 +39,7 @@ pnpm add @effect-atom-query/react effect @effect/atom-react react
 pnpm add -D @effect-atom-query/devtools   # optional
 ```
 
-Requires `effect` 4.1+, `@effect/atom-react` 4.1+ and React 19. The library is
+Requires `effect` 4.2.1+, `@effect/atom-react` 4.2.1+ and React 19. The library is
 developed and type-checked with TypeScript 7.
 
 Installing through a company npm proxy that returns `404 Not Found`? See

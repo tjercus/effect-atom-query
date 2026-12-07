@@ -1,6 +1,17 @@
 import { assert, describe, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
-import { DateTime, Effect, Exit, Layer, Option, Schema, Scope, Stream } from "effect";
+import {
+  DateTime,
+  Deferred,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  Option,
+  Schema,
+  Scope,
+  Stream,
+} from "effect";
 import { KeyValueStore } from "effect/persistence";
 import { AtomRegistry } from "effect/reactivity";
 import { TestClock } from "effect/testing";
@@ -21,6 +32,7 @@ const Todo = Schema.Struct({ title: Schema.String, due: Schema.Option(Schema.Dat
 const persistedClient = (
   options?: QueryPersister.Options,
   online = OnlineManager.make({ setup: () => () => {} }),
+  focus = FocusManager.make({ setup: () => () => {} }),
 ): Effect.Effect<
   { client: QueryClient.Service; registry: AtomRegistry.AtomRegistry; close: Effect.Effect<void> },
   never,
@@ -30,10 +42,7 @@ const persistedClient = (
     const scope = yield* Effect.scope;
     const child = yield* Scope.fork(scope);
     const client = yield* QueryClient.make().pipe(
-      Effect.provideService(
-        FocusManager.FocusManager,
-        FocusManager.make({ setup: () => () => {} }),
-      ),
+      Effect.provideService(FocusManager.FocusManager, focus),
       Effect.provideService(OnlineManager.OnlineManager, online),
       Effect.provideService(Scope.Scope, child),
     );
@@ -63,6 +72,172 @@ const todosQuery = (runs: ReturnType<typeof counter>) =>
   });
 
 describe("QueryPersister", () => {
+  it.effect("flushes pending writes when focus is lost, then throttles again", () =>
+    Effect.gen(function* () {
+      const focus = FocusManager.make({ setup: () => () => {}, isFocused: () => true });
+      const a = yield* persistedClient({ throttle: "1 minute" }, undefined, focus);
+      const q = Query.single({
+        key: ["focus-persistence"],
+        run: Effect.succeed(1),
+        persist: { schema: Schema.Number },
+      });
+      const store = yield* KeyValueStore.KeyValueStore;
+      a.registry.mount(q);
+      yield* settle;
+      assert.isFalse(yield* store.has("effect-atom-query"));
+
+      focus.setFocused(false);
+      yield* settle;
+      const readData = Effect.map(
+        store.get("effect-atom-query"),
+        (raw) => JSON.parse(raw!).queries[0].data,
+      );
+      assert.strictEqual(yield* readData, 1);
+      // Still unfocused: later changes are throttled, not written one by one.
+      yield* a.client.setQueryData(q, 2);
+      yield* settle;
+      assert.strictEqual(yield* readData, 1);
+      yield* TestClock.adjust("1 minute");
+      yield* settle;
+      assert.strictEqual(yield* readData, 2);
+
+      focus.setFocused(true);
+      yield* a.client.setQueryData(q, 3);
+      yield* settle;
+      assert.strictEqual(yield* readData, 2);
+      yield* TestClock.adjust("1 minute");
+      yield* settle;
+      assert.strictEqual(yield* readData, 3);
+      yield* a.close;
+    }).pipe(Effect.provide(KeyValueStore.layerMemory)),
+  );
+
+  it.effect("serializes writes while a previous storage write is in flight", () =>
+    Effect.gen(function* () {
+      const store = yield* KeyValueStore.KeyValueStore;
+      const gate = yield* Deferred.make<void>();
+      const focus = FocusManager.make({ setup: () => () => {}, isFocused: () => false });
+      let writes = 0;
+      const delayed = KeyValueStore.make({
+        ...store,
+        set: (key, value) =>
+          Effect.suspend(() => {
+            writes++;
+            return (writes === 1 ? Deferred.await(gate) : Effect.void).pipe(
+              Effect.andThen(store.set(key, value)),
+            );
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const a = yield* persistedClient(undefined, undefined, focus);
+        const q = Query.single({
+          key: ["serial-writes"],
+          run: Effect.succeed(1),
+          persist: { schema: Schema.Number },
+        });
+        a.registry.mount(q);
+        yield* settle;
+        yield* TestClock.adjust("1 second");
+        yield* settle;
+        assert.strictEqual(writes, 1);
+        yield* a.client.setQueryData(q, 2);
+        yield* settle;
+        yield* TestClock.adjust("1 second");
+        yield* settle;
+        assert.strictEqual(writes, 1);
+        yield* Deferred.succeed(gate, undefined);
+        yield* settle;
+        yield* TestClock.adjust("1 second");
+        yield* settle;
+        assert.strictEqual(writes, 2);
+        const raw = yield* store.get("effect-atom-query");
+        assert.strictEqual(JSON.parse(raw!).queries[0].data, 2);
+        yield* a.close;
+      }).pipe(Effect.provideService(KeyValueStore.KeyValueStore, delayed));
+    }).pipe(Effect.provide(KeyValueStore.layerMemory)),
+  );
+
+  it.effect("waits for an in-flight write before the final snapshot", () =>
+    Effect.gen(function* () {
+      const store = yield* KeyValueStore.KeyValueStore;
+      const gate = yield* Deferred.make<void>();
+      const focus = FocusManager.make({ setup: () => () => {}, isFocused: () => false });
+      let writes = 0;
+      let closed = false;
+      const delayed = KeyValueStore.make({
+        ...store,
+        set: (key, value) =>
+          Effect.suspend(() => {
+            writes++;
+            return (writes === 1 ? Deferred.await(gate) : Effect.void).pipe(
+              Effect.andThen(store.set(key, value)),
+            );
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const a = yield* persistedClient(undefined, undefined, focus);
+        const q = Query.single({
+          key: ["close-writes"],
+          run: Effect.succeed(1),
+          persist: { schema: Schema.Number },
+        });
+        a.registry.mount(q);
+        yield* settle;
+        yield* TestClock.adjust("1 second");
+        yield* settle;
+        yield* a.client.setQueryData(q, 2);
+        const closing = yield* Effect.forkChild(
+          a.close.pipe(Effect.andThen(Effect.sync(() => (closed = true)))),
+        );
+        yield* settle;
+        assert.isFalse(closed);
+        assert.strictEqual(writes, 1);
+        yield* Deferred.succeed(gate, undefined);
+        yield* Fiber.join(closing);
+        assert.isTrue(closed);
+        assert.strictEqual(writes, 2);
+        const raw = yield* store.get("effect-atom-query");
+        assert.strictEqual(JSON.parse(raw!).queries[0].data, 2);
+      }).pipe(Effect.provideService(KeyValueStore.KeyValueStore, delayed));
+    }).pipe(Effect.provide(KeyValueStore.layerMemory)),
+  );
+
+  it.effect("keeps writing after a write dies", () =>
+    Effect.gen(function* () {
+      const store = yield* KeyValueStore.KeyValueStore;
+      let calls = 0;
+      const a = yield* persistedClient({
+        shouldPersistQuery: () => {
+          calls++;
+          if (calls === 1) {
+            throw new Error("boom");
+          }
+          return true;
+        },
+      });
+      const q = Query.single({
+        key: ["dies-once"],
+        run: Effect.succeed(1),
+        persist: { schema: Schema.Number },
+      });
+      a.registry.mount(q);
+      yield* settle;
+      yield* TestClock.adjust("1 second");
+      yield* settle;
+      assert.strictEqual(calls, 1);
+      assert.isFalse(yield* store.has("effect-atom-query"));
+
+      yield* a.client.setQueryData(q, 2);
+      yield* settle;
+      yield* TestClock.adjust("1 second");
+      yield* settle;
+      assert.strictEqual(calls, 2);
+      const raw = yield* store.get("effect-atom-query");
+      assert.strictEqual(JSON.parse(raw!).queries[0].data, 2);
+      yield* a.close;
+    }).pipe(Effect.provide(KeyValueStore.layerMemory)),
+  );
+
   it.effect("round-trips persisted queries through storage, typed by their schema", () =>
     Effect.gen(function* () {
       const first = counter();
@@ -258,6 +433,30 @@ describe("QueryPersister", () => {
       yield* settle;
       assert.deepStrictEqual(saved, ["written offline"]);
       assert.strictEqual(yield* b.client.isMutating(), 0);
+    }).pipe(Effect.provide(KeyValueStore.layerMemory)),
+  );
+
+  it.effect("writes mutation changes right away while unfocused", () =>
+    Effect.gen(function* () {
+      const store = yield* KeyValueStore.KeyValueStore;
+      const addTodo = Mutation.make({
+        key: ["todos", "add-hidden"],
+        run: (title: string) => Effect.succeed(title),
+        persist: { variables: Schema.String },
+      });
+      const offline = OnlineManager.make({ setup: () => () => {}, initialOnline: false });
+      const focus = FocusManager.make({ setup: () => () => {}, isFocused: () => false });
+      const a = yield* persistedClient(
+        { mutations: [addTodo], throttle: "1 minute" },
+        offline,
+        focus,
+      );
+      a.registry.mount(addTodo);
+      a.registry.set(addTodo, "written hidden");
+      yield* settle;
+      const raw = yield* store.get("effect-atom-query");
+      assert.strictEqual(JSON.parse(raw!).mutations.length, 1);
+      yield* a.close;
     }).pipe(Effect.provide(KeyValueStore.layerMemory)),
   );
 

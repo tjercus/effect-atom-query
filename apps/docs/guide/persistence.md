@@ -29,7 +29,9 @@ const runtime = ManagedRuntime.make(
 ```
 
 - Snapshots are written (throttled) as the cache changes, and once more when the
-  runtime closes.
+  runtime closes. Losing focus flushes pending writes right away, and while
+  unfocused, mutation changes are written without waiting for the throttle.
+  Browser shutdown can still interrupt asynchronous storage.
 - On start, stored entries are kept as JSON and **decoded lazily with the
   query's own schema** the first time the query is used. `DateTime`, `Option`,
   branded and class types come back as real values. Data that no longer
