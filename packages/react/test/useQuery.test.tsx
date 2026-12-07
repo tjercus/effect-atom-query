@@ -31,6 +31,9 @@ afterEach(async () => {
   }
 });
 
+// `<Activity>` ships in React 19.2; CI also tests the minimum supported React.
+const itWithActivity = "Activity" in React ? it : it.skip;
+
 describe("QueryClientProvider", () => {
   it("provides the client and binds it to the atom registry", async () => {
     const { client } = setup();
@@ -66,7 +69,7 @@ describe("QueryClientProvider", () => {
     expect(result.current).toBe(client);
   });
 
-  it.each(["owned", "shared"] as const)(
+  itWithActivity.each(["owned", "shared"] as const)(
     "keeps the %s registry bound while React Activity hides the provider",
     async (kind) => {
       const { client } = setup();
@@ -101,7 +104,7 @@ describe("QueryClientProvider", () => {
     },
   );
 
-  it("unbinds a shared registry when its hidden Activity unmounts", async () => {
+  itWithActivity("unbinds a shared registry when its hidden Activity unmounts", async () => {
     const { client } = setup();
     const registry = AtomRegistry.make();
     const tree = (mode: "visible" | "hidden") => (
@@ -118,21 +121,24 @@ describe("QueryClientProvider", () => {
     registry.dispose();
   });
 
-  it("unbinds a shared registry when a provider pre-rendered in a hidden Activity unmounts", async () => {
-    const { client } = setup();
-    const registry = AtomRegistry.make();
-    const { unmount } = render(
-      <React.Activity mode="hidden">
-        <QueryClientProvider client={client} registry={registry} />
-      </React.Activity>,
-    );
-    expect(registry.get(QueryClient.current)).toEqual(Option.some(client));
-    unmount();
-    await waitFor(() => expect(registry.get(QueryClient.current)).toEqual(Option.none()));
-    registry.dispose();
-  });
+  itWithActivity(
+    "unbinds a shared registry when a provider pre-rendered in a hidden Activity unmounts",
+    async () => {
+      const { client } = setup();
+      const registry = AtomRegistry.make();
+      const { unmount } = render(
+        <React.Activity mode="hidden">
+          <QueryClientProvider client={client} registry={registry} />
+        </React.Activity>,
+      );
+      expect(registry.get(QueryClient.current)).toEqual(Option.some(client));
+      unmount();
+      await waitFor(() => expect(registry.get(QueryClient.current)).toEqual(Option.none()));
+      registry.dispose();
+    },
+  );
 
-  it.each(["reveal", "unmount"] as const)(
+  itWithActivity.each(["reveal", "unmount"] as const)(
     "keeps a shared registry bound when the client changes while hidden, then %ss",
     async (next) => {
       const a = setup();
