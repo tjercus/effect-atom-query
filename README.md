@@ -17,9 +17,6 @@ written as idiomatic [Effect](https://effect.website) and built on Effect Atoms.
   backoff), the same triggers (mount, window focus, reconnect, polling), request
   deduplication, structural sharing, query filters and hooks.
 
-> **Status:** pre-release (0.x), not yet published to npm. The API may still
-> change.
-
 ## Contents
 
 - [Install](#install)
